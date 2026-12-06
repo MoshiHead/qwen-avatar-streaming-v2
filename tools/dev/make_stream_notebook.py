@@ -293,7 +293,7 @@ S5B_MD = r'''
 ## 5b · Avatar project and the avatar-aware Qwen files
 
 * Clones (or updates) **this project** into `PROJECT_DIR`. Generated folders (`env/`, `weights/`, `hf/`, `logs/`) are kept on updates.
-* Installs the Qwen-side avatar bridge from `integration/qwen_duplex/` into the Aiden checkout (`code/duplex/`): `avatar_sink.py` (talks to the avatar service), `live_session.py`, `server.py`, `page.html` (the browser A/V player) and their tests. The copy on GitHub is an older bridge for a different avatar protocol, so this step is required. Section 5 restores the committed files before updating, so the update always fast-forwards; this cell then re-applies the bridge.
+* Installs the Qwen-side avatar bridge from `integration/qwen_duplex/` into the Aiden checkout (`code/duplex/`): `avatar_sink.py` (talks to the avatar service), `live_session.py`, `server.py`, `page.html` (the browser A/V player), `search_cache.py` (reuses web-search results for repeated or reworded questions) and their tests. The copy on GitHub is an older bridge for a different avatar protocol, so this step is required. Section 5 restores the committed files before updating, so the update always fast-forwards; this cell then re-applies the bridge.
 '''
 
 S5B = r'''
@@ -317,7 +317,8 @@ need = ["scripts/env.sh", "scripts/setup_env.sh", "scripts/prepare_student.sh", 
         "src/niloys/student/model.py", "src/niloys/student/renderer.py",
         "src/moshi_pkg/moshi/models/loaders.py", "tools/test_question.wav",
         "integration/apply_to_qwen_repo.sh"]
-BRIDGE = ["avatar_sink.py", "live_session.py", "server.py", "page.html", "avatar_page.html", "test_avatar_sink.py"]
+BRIDGE = ["avatar_sink.py", "live_session.py", "server.py", "page.html", "avatar_page.html", "test_avatar_sink.py",
+          "search_cache.py", "test_search_cache.py"]   # web-search reuse (same question asked again / reworded)
 need += [f"integration/qwen_duplex/{f}" for f in BRIDGE]
 missing = [f for f in need if not (PROJECT / f).is_file()]
 if missing:
@@ -751,7 +752,7 @@ s3 = patch(texts[I_S3], "stop_aiden(quiet=True)          # an earlier Aiden serv
 s5 = patch(texts[I_S5], """    remote = sh_out(f"git -C '{REPO}' remote get-url origin")\n""",
            """    remote = sh_out(f"git -C '{REPO}' remote get-url origin")
     # Section 5b replaces the avatar bridge files: restore the committed ones so the update fast-forwards
-    sh(f"cd '{REPO}' && for f in avatar_sink.py live_session.py server.py page.html avatar_page.html test_avatar_sink.py; do "
+    sh(f"cd '{REPO}' && for f in avatar_sink.py live_session.py server.py page.html avatar_page.html test_avatar_sink.py search_cache.py test_search_cache.py; do "
        f"if git ls-files --error-unmatch code/duplex/$f >/dev/null 2>&1; then git checkout -q -- code/duplex/$f; "
        f"else rm -f code/duplex/$f; fi; done; rm -f code/duplex/*.bak-*", check=False, quiet=True)
 """)

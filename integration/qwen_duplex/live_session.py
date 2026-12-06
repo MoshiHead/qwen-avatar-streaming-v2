@@ -28,6 +28,7 @@ from aiohttp import WSMsgType, web
 
 from avatar_sink import AvatarSink
 from convo_log import open_log, NullLog
+from search_cache import SearchCache, annotate, compact, search_intent
 
 LOG = logging.getLogger(__name__)
 RATE = 16000
@@ -67,6 +68,13 @@ FILLER = frozenset('wait actually hold on hang sorry um umm uh uhh so well ok ok
                    'hey excuse me just a second one oh and but stop like i mean'.split())
 ANSWER_WORDS = frozenset('no nope ok okay yes'.split())
 FRAGMENT_HOLD, FRAGMENT_MAX = 1.2, 4.0
+# While the user keeps talking, a held fragment waits up to this long for the rest.
+FRAGMENT_WAIT_MAX = 30.0
+# v1 run: "US dollar to" ‖ "bdt exchange rates today is what" was split by a pause and
+# answered twice ("You cut off your question," then the rate). An unpunctuated transcript
+# ending on one of these words is held like "Wait," and joined with the continuation;
+# if none comes it is still answered, only FRAGMENT_HOLD later.
+DANGLING = frozenset('to into and or of the a an than versus vs between my your our their its'.split())
 FUNCTION_WORDS = frozenset(
     'a an the of to in on at by for from with and or but so as than that which who whose '
     'is are was were be been being am it its this these those there their his her my your '
@@ -145,7 +153,11 @@ LIVE_ALWAYS = re.compile(
     rf'{CURRENCY}\s+(?:to|vs\.?|versus|against)\s+{CURRENCY}|'
     rf'(?:convert|conversion\s+of)\s+(?:{AMOUNT})?{CURRENCY}|'
     r'(?:bitcoin|btc|ethereum|crypto(?:currency)?|gold|silver|oil|crude|petrol|diesel|fuel|gas|'
-    r'share|stock|market)\s+(?:prices?|rates?|values?)|'
+    r'share|stock|market)\s+(?:(?:market|closing|opening|spot|current|trading|average)\s+)?'
+    r'(?:prices?|rates?|values?)|'
+    # "bitcoin closing price on December 4th" matched nothing and was answered from memory.
+    r'(?:closing|opening)\s+prices?|market\s+cap(?:italization)?|'
+    r'how\s+much\s+(?:is|are|was)\s+(?:an?\s+|one\s+)?(?:bitcoin|btc|ethereum|eth|gold|silver)|'
     r'headlines?|breaking\s+news|who\s+(?:won|is\s+winning|is\s+leading)|'
     r'(?:live|final)\s+scores?|(?<!my )(?<!our )(?<!your )(?<!his )(?<!her )'
     r'scores?\s+(?:of|in|for)\s+(?:the|today|yesterday|last)|'
@@ -210,6 +222,39 @@ def is_fragment(text):
     """Only floor-taking filler, no request yet: "Wait, actually," / "Um, so" / "Sorry,"."""
     words = utterance_text(text).split()
     return 0 < len(words) <= 5 and all(w in FILLER for w in words)
+
+
+def is_dangling(text):
+    """A sentence cut off by a pause: "US dollar to", "what is the price of the".
+    Whisper ends a complete sentence with punctuation, so a punctuated one never counts."""
+    if re.search(r'[.?!…]["”’)]*\s*$', text.strip()):
+        return False
+    words = utterance_text(text).split()
+    return len(words) >= 2 and words[-1] in DANGLING and not is_fragment(text)
+
+
+# The code says "I’ll check the web." before a search. A model sentence that repeats it
+# after the results are in is dropped (v1 run, epoch 7: "I’ll check the web. I'll check
+# the web." followed by a second, rejected search instead of the answer).
+SEARCH_ACK = 'I’ll check the web.'
+ACK_LIKE = re.compile(
+    r"\s*(?:ok(?:ay)?[,.]?\s+|sure[,.]?\s+)?(?:I['’]ll|I will|let me|I['’]m going to|I am going to)\s+"
+    r"(?:quickly\s+|just\s+)?(?:check|look|search|find)(?:\s+(?:that|it|this|for you|up|on|the|"
+    r"web|internet|online|now|again|for that))*\s*[.!…]*\s*", re.I)
+# Second attempt after the model tried to search again instead of answering.
+ANSWER_NUDGE = ('Answer the latest question now, in one to three spoken sentences, from the web '
+                'results above. Do not say you will check, search or look anything up, and do not '
+                'call any tool.')
+
+
+def found_line(result, limit=230):
+    """Last-resort spoken answer straight from the search summary."""
+    answer = re.sub(r'\s+', ' ', str((result or {}).get('answer') or '')).strip()
+    if not answer:
+        return None
+    first = re.match(r'.+?[.!?](?=\s|$)', answer)
+    text = (first.group() if first else answer)[:limit].rstrip()
+    return f'Here’s what I found: {text}'
 
 
 # Whisper invents a few stock phrases on clicks, breaths and room noise. The v1 run on a
@@ -389,15 +434,29 @@ def live_head(text):
     Bangladesh?" -> "dollar rate in Bangladesh"."""
     original = text.strip(' .,:?!')
     head = LIVE_QUERY_TIME.sub('', LIVE_QUERY_LEAD.sub('', original)).strip(' .,:?!')
-    return re.sub(r'^(?:the|a|an)\s+', '', head, flags=re.I) or original
+    # v1 run: "bdt exchange rates today is what" went to Tavily as "... is what".
+    head = re.sub(r'\s+(?:is|are|was|were)\s+(?:what|how\s+much)\s*$', '', head, flags=re.I)
+    return re.sub(r'^(?:the|a|an)\s+', '', head, flags=re.I).strip() or original
+
+
+EXPLICIT_DATE = re.compile(
+    rf'\b(?:\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?{MONTH}|{MONTH}\s+\d{{1,2}}(?:st|nd|rd|th)?)\b'
+    r'|\b\d{4}-\d{2}-\d{2}\b', re.I)
 
 
 def live_query(query, today):
     """Search-engine form of a live question: no scaffolding and an explicit date, so
     a stale page from an earlier year does not rank first. "What is the today's dollar
     rate in Bangladesh" -> "dollar rate in Bangladesh 5 December 2026".
+
+    A question that names its own date keeps it: v1 run, "bitcoin market price on 5th
+    december" was sent as "... on 5th december in us dollar 6 December 2026", and the
+    top result was a prediction market for 6 December. Only a missing year is added.
     """
     head, sep, topic = query.partition(' — topic: ')
+    if EXPLICIT_DATE.search(head):
+        year = '' if re.search(r'\b(?:19|20)\d{2}\b', head) else f' {today.year}'
+        return f'{live_head(head)}{sep}{topic}{year}'[:256].strip()
     return f'{live_head(head)}{sep}{topic} {today.day} {today:%B %Y}'[:256].strip()
 
 
@@ -553,6 +612,7 @@ class Prompt:
     played: str = ''
     tools_ctx: list = field(default_factory=list)
     available_tools: list | None = None
+    note: str = ''          # extra system instruction for this attempt only
 
 
 @dataclass
@@ -569,6 +629,7 @@ class Reply:
     holding: bool = False
     generated: bool = False
     task: asyncio.Task | None = None
+    ack: str = ''           # code-spoken preamble ("I’ll check the web."), not model output
 
     @property
     def played(self):
@@ -621,6 +682,10 @@ class Connection:
         self.asr_revision = 0
         self.finishing = set()
         self.fragment = None   # held "Wait, actually," awaiting the rest of the sentence
+        # Web results are reused across turns (and reconnects: the Demo owns the cache).
+        cache = getattr(demo, 'search_cache', None)      # (an empty cache is falsy: no `or`)
+        self.search_cache = cache if cache is not None else SearchCache()
+        self.intents = deque(maxlen=8)   # this conversation's search intents, oldest first
 
     async def send(self, kind, **payload):
         if not self.ws.closed:
@@ -667,8 +732,9 @@ class Connection:
             # The service drops this reply's queued and look-ahead audio; the browser drops
             # its buffered packets of this epoch on the 'cancel' message below.
             await avatar.cancel(r.epoch)
-        self.history.append([{'role': 'user', 'content': r.text.replace('<', '‹').replace('>', '›')}] +
-                            ([{'role': 'assistant', 'content': r.played}] if r.played else []))
+        # Search results stay with the turn only if some of the answer was heard; the
+        # result itself is in the search cache either way.
+        self.history.append(self.turn_record(r, with_tools=bool(self.spoken(r))))
         self.reply = None
         await self.send('cancel', epoch=r.epoch, reason=reason)
         await self.send('state', state='listening')
@@ -685,6 +751,39 @@ class Connection:
     def history_messages(self):
         return [m for turn in self.history for m in turn]
 
+    @staticmethod
+    def spoken(r):
+        """What the user heard from the model: the code's own "I’ll check the web." is
+        removed. Kept in history it taught the model to say it, and then search again,
+        before every answer (v1 run, epoch 7)."""
+        said = r.played
+        if r.ack and said.startswith(r.ack):
+            said = said[len(r.ack):].strip()
+        return said
+
+    def turn_record(self, r, with_tools=True):
+        """One history turn: the request, web results in compact form (summary, sites,
+        time; the full excerpts stay in the cache) and what was heard."""
+        turn = [{'role': 'user', 'content': r.text.replace('<', '‹').replace('>', '›')}]
+        if with_tools:
+            for m in r.messages:
+                if m.get('tool_calls'):
+                    turn.append({**m, 'content': ''})
+                elif m.get('role') == 'tool':
+                    try:
+                        data = json.loads(m['content'])
+                    except (TypeError, ValueError):
+                        data = None
+                    if isinstance(data, dict) and data.get('source') == 'tavily':
+                        m = {**m, 'content': json.dumps(compact(data), ensure_ascii=False)}
+                    turn.append(m)
+                else:
+                    turn.append(m)
+        said = self.spoken(r)
+        if said:
+            turn.append({'role': 'assistant', 'content': said})
+        return turn
+
     async def generate(self, r, events):
         loop = asyncio.get_running_loop()
         queue = asyncio.Queue()
@@ -698,24 +797,46 @@ class Connection:
         history = self.history_messages()
         available = tools_for_turn(self.demo.brain.tools, r.text, history)
         try:
+            today = datetime.now().astimezone().date()
             raw_query = requested_search(r.text, history)
-            search_query = raw_query
-            if search_query and (needs_live_data(r.text) or needs_live_data(search_query)):
-                search_query = live_query(search_query, datetime.now().astimezone().date())
+            live = bool(raw_query) and (needs_live_data(r.text) or needs_live_data(raw_query))
+            search_query = live_query(raw_query, today) if live else raw_query
+            web_offered = any(t['function']['name'] == 'web_search' for t in available)
+            intent = hit = None
+            if search_query and web_offered:
+                # Same information asked before ("USD to BDT" / "dollar rate in Bangladesh"
+                # / "bdt exchange rate today") and still fresh: answer from the stored
+                # result instead of searching again. See search_cache.py.
+                intent = search_intent(r.text, raw_query, today, live=live,
+                                       recent=tuple(reversed(self.intents)))
+                if intent.query:
+                    search_query = intent.query      # canonical, dated query
+                hit = None if intent.refresh else self.search_cache.lookup(intent)
+                self.intents.append(intent)
             offered = [t['function']['name'] for t in available]
             self.log.event('ROUTE', r.text, epoch=r.epoch, tools=offered,
                            live_data=needs_live_data(r.text), raw_query=raw_query,
                            search_query=search_query,
+                           intent=f'{intent.kind}:{intent.label}@{intent.when}' if intent else None,
+                           cache=('hit' if hit else 'refresh' if intent and intent.refresh else
+                                  'miss' if intent else None),
+                           cache_age_s=round(hit.age) if hit else None,
+                           cache_ttl_s=round(intent.ttl) if intent else None,
                            web_search_configured=bool(getattr(self.demo, 'web_search', None)),
                            history_turns=len(self.history))
-            if search_query and any(t['function']['name'] == 'web_search' for t in available):
-                print(f'[search {r.epoch}] query={search_query!r}', flush=True)
+            if search_query and web_offered:
                 call = {'type': 'function', 'function': {'name': 'web_search',
                                                          'arguments': {'query': search_query}}}
-                ack = 'I’ll check the web.'
-                public.append(ack)
-                r.speech.put_nowait(ack)
-                results = await self.resolve_tools(r, [call])
+                if hit:
+                    print(f'[search {r.epoch}] cache hit age={hit.age:.0f}s '
+                          f'query={hit.entry.query!r}', flush=True)
+                    results = await self.resolve_tools(r, [call], cached=[hit])
+                else:
+                    print(f'[search {r.epoch}] query={search_query!r}', flush=True)
+                    r.ack = SEARCH_ACK
+                    public.append(SEARCH_ACK)
+                    r.speech.put_nowait(SEARCH_ACK)
+                    results = await self.resolve_tools(r, [call], intent=intent)
                 if results is None:
                     return
                 available = []  # summarize the result; never start a second search here
@@ -731,8 +852,11 @@ class Connection:
                 # Read from the thinker thread: two plain attribute/len reads, no await.
                 return bool(getattr(tts, 'busy', False)) and r.speech.qsize() >= THINKER_YIELD
 
+            note, nudged, model_spoke = '', False, False
             for attempt in range(3):
-                prompt = Prompt(events, history, tools_ctx=list(r.messages), available_tools=available)
+                prompt = Prompt(events, history, tools_ctx=list(r.messages), available_tools=available,
+                                note=note)
+                searched = self.last_search(r)
 
                 async def inference():
                     try:
@@ -755,6 +879,13 @@ class Connection:
                             continue
                         if kind == 'sentence':
                             text = payload['text']
+                            if searched is not None and not model_spoke and ACK_LIKE.fullmatch(text):
+                                # Results are already in: "I'll check the web." again
+                                # would be a second announcement and no answer.
+                                self.log.event('ROUTE', text, epoch=r.epoch,
+                                               decision='dropped repeated search announcement')
+                                continue
+                            model_spoke = True
                             # The thinker already cuts a LEAD_WORDS lead-in; this catches a
                             # long first clause (lead disabled, or avatar's historic 8-word cut).
                             # It used to run only with an avatar, so browser mode synthesised
@@ -775,10 +906,37 @@ class Connection:
                 finally:
                     if not task.done():
                         task.cancel()
+                if r.cancelled.is_set():
+                    return      # superseded: an empty output here is not "no answer"
                 try:
-                    calls = tool_calls(raw, available)
+                    calls, error = tool_calls(raw, available), None
                 except ValueError as exc:
-                    await self.send('error', message=str(exc))
+                    calls, error = None, exc
+                ok_result = searched if searched and searched.get('status') == 'ok' else None
+                if ok_result and not model_spoke and not calls:
+                    # v1 run, epoch 7: a good USD/BDT result was in the prompt, the model
+                    # asked to search again, and the user heard "The search didn't turn up
+                    # a clear answer". Ask once more for the answer; failing that, read
+                    # the search summary rather than claim nothing was found.
+                    if not nudged and attempt < 2:
+                        nudged, note = True, ANSWER_NUDGE
+                        self.log.event('ROUTE', str(error or 'no answer text'), epoch=r.epoch,
+                                       decision='retry: answer from the search results')
+                        continue
+                    message = found_line(ok_result) or ('The search didn’t turn up a clear answer '
+                                                        'for that. Could you tell me a bit more?')
+                    self.log.event('ROUTE', str(error or 'no answer text'), epoch=r.epoch,
+                                   decision='spoke the search summary')
+                    public.append(message)
+                    r.speech.put_nowait(message)
+                    break
+                if error is not None and model_spoke and searched is not None:
+                    # The answer was already spoken; only a stray tool block followed it.
+                    self.log.event('ROUTE', str(error), epoch=r.epoch,
+                                   decision='ignored tool call after the answer')
+                    break
+                if error is not None:
+                    await self.send('error', message=str(error))
                     # v2 run: after the one allowed web search the model asked for a second
                     # one (the first returned the wrong topic) and the user was told to
                     # "rephrase" a request that was fine. Say what actually happened.
@@ -786,7 +944,7 @@ class Connection:
                                'Could you tell me a bit more about what you want to know?'
                                if any(m.get('role') == 'tool' for m in r.messages) else
                                'I couldn’t complete that lookup. Could you rephrase the request?')
-                    self.log.event('ROUTE', str(exc), epoch=r.epoch, decision='tool call rejected',
+                    self.log.event('ROUTE', str(error), epoch=r.epoch, decision='tool call rejected',
                                    searched_already=any(m.get('role') == 'tool' for m in r.messages))
                     public.append(message)
                     r.speech.put_nowait(message)
@@ -809,20 +967,53 @@ class Connection:
         finally:
             audio.cancel()
 
-    async def resolve_tools(self, r, calls):
+    @staticmethod
+    def last_search(r):
+        """The newest web-search result in this turn's tool context, or None."""
+        for m in reversed(r.messages):
+            if m.get('role') == 'tool':
+                try:
+                    data = json.loads(m['content'])
+                except (TypeError, ValueError):
+                    return None
+                return data if isinstance(data, dict) and data.get('source') == 'tavily' else None
+        return None
+
+    async def resolve_tools(self, r, calls, *, intent=None, cached=None):
+        """Run tool calls, or (cached=[Hit, ...]) replay stored web results through the same
+        protocol: the model sees an ordinary tool result, marked cached with its time."""
         r.holding = True
         await self.send('state', state='hold', epoch=r.epoch)
         for call in calls:
             f = call['function']
-            await self.send('tool', stage='pending', name=f['name'], args=f['arguments'], epoch=r.epoch)
+            await self.send('tool', stage='pending', name=f['name'], args=f['arguments'], epoch=r.epoch,
+                            cached=bool(cached))
 
-        async def run(call):
+        async def run(call, hit=None):
             f = call['function']
             t0 = time.monotonic()
-            self.log.event('TOOL', f"{f['name']} called", epoch=r.epoch, args=f['arguments'])
-            if f['name'] == 'web_search' and self.demo.web_search:
+            if hit is not None:
+                result = hit.result()
+                self.log.event('TOOL', f"{f['name']} reused", epoch=r.epoch, args=f['arguments'],
+                               age_s=round(hit.age), match=hit.match, score=round(hit.score, 2),
+                               original_query=hit.entry.query, uses=hit.entry.hits,
+                               saved_search=True)
+            elif f['name'] == 'web_search' and self.demo.web_search:
+                self.log.event('TOOL', f"{f['name']} called", epoch=r.epoch, args=f['arguments'])
                 result = await self.demo.web_search(f['arguments']['query'])
+                if isinstance(result, dict) and result.get('status') == 'ok':
+                    # Stored even if this reply is cancelled: the user often asks again.
+                    self.search_cache.store(intent, f['arguments']['query'], result)
+                    result = annotate(result, time.time())
+                elif intent is not None:
+                    old = self.search_cache.lookup(intent, allow_stale=True)
+                    if old is not None:
+                        self.log.event('TOOL', f"{f['name']} failed; using an earlier result",
+                                       epoch=r.epoch, age_s=round(old.age),
+                                       reason=(result or {}).get('reason'))
+                        result = old.result()
             else:
+                self.log.event('TOOL', f"{f['name']} called", epoch=r.epoch, args=f['arguments'])
                 await asyncio.sleep(self.demo.tool_delay)
                 result = demo_tool(call)
             # A tool result is arbitrary data, so it is nested rather than spread into
@@ -837,12 +1028,15 @@ class Connection:
                            if isinstance(sources, list) else None)
             return result
 
-        results = await asyncio.gather(*(run(c) for c in calls))
+        results = await asyncio.gather(*(run(c, cached[i] if cached else None)
+                                         for i, c in enumerate(calls)))
         # If user audio is being resolved, do not let an old result race it.
         await self.input_clear.wait()
         if self.reply is not r:
             return None
-        r.messages.append({'role': 'assistant', 'content': r.played if not r.messages else '',
+        # Only the model's own words precede its call; our spoken "I’ll check the web."
+        # is not model output (kept here, the model learned to repeat it, v1 epoch 7).
+        r.messages.append({'role': 'assistant', 'content': self.spoken(r) if not r.messages else '',
                            'tool_calls': calls})
         for call, result in zip(calls, results):
             name = call['function']['name']
@@ -924,12 +1118,8 @@ class Connection:
 
     async def finish(self, r):
         if self.reply is r and r.generated and len(r.chunks) == len(r.heard):
-            turn = [{'role': 'user', 'content': r.text.replace('<', '‹').replace('>', '›')}]
             # The final played transcript already contains the audible preamble.
-            turn.extend({**m, 'content': ''} if m.get('tool_calls') else m for m in r.messages)
-            if r.played:
-                turn.append({'role': 'assistant', 'content': r.played})
-            self.history.append(turn)
+            self.history.append(self.turn_record(r))
             self.reply = None
             await self.send('state', state='listening')
 
@@ -1151,7 +1341,11 @@ class Connection:
                 return
             words = res.get('words') or []
             held, self.fragment = self.fragment, None
-            if held and time.monotonic() - held['t'] <= FRAGMENT_MAX:
+            # Join if the continuation came soon after, or STARTED during the hold: a long
+            # continuation ("bdt exchange rates today is what", 3.6 s) ends its ASR later
+            # than FRAGMENT_MAX, though the user never stopped talking.
+            if held and (time.monotonic() - held['t'] <= FRAGMENT_MAX
+                         or mic.onset_at <= held['t'] + FRAGMENT_HOLD):
                 text, words = f"{held['text']} {text}", held['words'] + words
                 self.log.event('JOIN', text, utt=mic.name, held=held['text'])
             if is_fragment(text):
@@ -1160,6 +1354,16 @@ class Connection:
                 if overlap and self.reply is overlap:
                     await self.cancel('voice interruption')   # "wait," still stops him at once
                 frag = self.fragment = {'text': text, 'words': words, 't': time.monotonic()}
+                await self.send('floor', control='<|wait|>', source='holding for the rest', text=text)
+                self.spawn(self.flush_fragment(frag))
+                return
+            if is_dangling(text):
+                self.log.event('ROUTE', text, utt=mic.name, decision='held fragment',
+                               why='ends mid-sentence, waiting for the rest')
+                if overlap and self.reply is overlap:
+                    await self.cancel('voice interruption')
+                frag = self.fragment = {'text': text, 'words': words, 't': time.monotonic(),
+                                        'answer': True}
                 await self.send('floor', control='<|wait|>', source='holding for the rest', text=text)
                 self.spawn(self.flush_fragment(frag))
                 return
@@ -1183,12 +1387,19 @@ class Connection:
                              reason='voice interruption' if overlap else 'new request')
 
     async def flush_fragment(self, frag):
-        """No continuation followed a held fragment: drop "wait", answer "no"/"okay"."""
+        """No continuation followed a held fragment: drop "wait", answer "no"/"okay" and a
+        sentence cut off mid-way. While the user is still talking the hold is extended,
+        so a continuation is joined; if that transcript is dropped (empty, echo, phantom),
+        the fragment is still flushed here instead of being stuck until the next turn."""
         await asyncio.sleep(FRAGMENT_HOLD)
+        while (self.fragment is frag and (self.mic is not None or self.input_jobs)
+               and time.monotonic() - frag['t'] < FRAGMENT_WAIT_MAX):
+            await asyncio.sleep(0.1)
         if self.fragment is not frag or self.mic is not None or self.input_jobs:
             return   # consumed, or the user is still talking (that transcript will join it)
         self.fragment = None
-        answers = bool(ANSWER_WORDS.intersection(utterance_text(frag['text']).split()))
+        answers = frag.get('answer') or bool(
+            ANSWER_WORDS.intersection(utterance_text(frag['text']).split()))
         self.log.event('ROUTE', frag['text'], decision='new turn' if answers else 'dropped',
                        why='held fragment expired')
         if answers:
@@ -1243,6 +1454,8 @@ class Demo:
         self.public_origin = public_origin
         self.access_code = access_code
         self.web_search = web_search
+        # One cache for the server: a page reload keeps results that are still fresh.
+        self.search_cache = SearchCache()
         self.session_key = (hmac.new(access_code.encode(), b'aiden-demo-cookie-v1', 'sha256').hexdigest()
                             if access_code else None)
         self.avatar = AvatarSink(avatar_origin, self._avatar_relay) if avatar_origin else None
@@ -1370,7 +1583,8 @@ class Demo:
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
-            self.log.close(turns=conn.epoch, utterances=conn.utterances)
+            self.log.close(turns=conn.epoch, utterances=conn.utterances,
+                           search_cache=dict(self.search_cache.stats, entries=len(self.search_cache)))
             self.log = NullLog()
             self.connection = None
         return ws
